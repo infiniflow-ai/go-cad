@@ -24,6 +24,10 @@ type RenderOptions struct {
 	// 稳健包围盒自动选择。调用方（如 RAGFlow 的 CAD 预览/裁图）可用它
 	// 指定图面区域，避免兜底视口选到远离文字的几何簇。
 	Box *[4]float64
+	// PageStdA PDF 页面吸附 A0-A4 标准幅面，默认 false 按图框世界尺寸
+	//（毫米假设）直折 pt；true 时视口宽高比与尺寸均接近标准幅面
+	//（按标准幅面 1:1 绘制的图框）则用标准物理幅面出页，打印友好
+	PageStdA bool
 }
 
 // RenderPNG 将文档模型空间渲染为 PNG 字节流。

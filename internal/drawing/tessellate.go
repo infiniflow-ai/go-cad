@@ -227,6 +227,13 @@ func (ts *Tessellator) AppendEntity(out []Primitive, ent any, t Xform, depth int
 	case *entity.EntUnderlay:
 		out = append(out, Primitive{Kind: 0, Strokes: tessUnderlay(e, t), Color: e.Color, Layer: e.Layer, Kind0: "UNDERLAY"})
 	case *entity.EntHatch:
+		// SolidFill=true 为实心填充语义（PDF 输出接合成环真填充），图案型
+		//（SolidFill=false，剖面线由查看器/线簇表达）保持描边口径——Kind0
+		// 标记区分，渲染层按 Kind0 分派
+		kind0 := "HATCH"
+		if e.SolidFill {
+			kind0 = "HATCH_SOLID"
+		}
 		for _, p := range e.Paths {
 			var pts []entity.Point2
 			for _, v := range p.Points {
@@ -236,7 +243,7 @@ func (ts *Tessellator) AppendEntity(out []Primitive, ent any, t Xform, depth int
 			for i := 0; i+1 < len(pts); i++ {
 				strokes = append(strokes, Stroke{pts[i].X, pts[i].Y, pts[i+1].X, pts[i+1].Y})
 			}
-			out = append(out, Primitive{Kind: 0, Strokes: strokes, Color: e.Color, Layer: e.Layer, Kind0: "HATCH"})
+			out = append(out, Primitive{Kind: 0, Strokes: strokes, Color: e.Color, Layer: e.Layer, Kind0: kind0})
 		}
 	case *entity.EntDimension:
 		// 标注的真实图形保存在匿名块（*Dxx，AnonymousBlock 引用）中：
@@ -559,14 +566,14 @@ func TessLwPolyline(e *entity.EntLwPolyline, t Xform) []Stroke {
 	// 免反复翻倍扩容（pprof 渲染分配 ~21%）
 	out := make([]Stroke, 0, len(e.Vertices)+8)
 	n := len(e.Vertices)
-	if n == 0 {
+	if n < 2 {
 		return nil
 	}
 	emitArc := func(p1, p2 entity.Point2, bulge float64) {
 		theta := 4 * math.Atan(bulge)
 		// 弦中点到圆心的距离
 		chord := math.Hypot(p2.X-p1.X, p2.Y-p1.Y)
-		if chord < 1e-12 {
+		if chord == 0 {
 			return
 		}
 		r := chord / (2 * math.Sin(math.Abs(theta)/2))
@@ -588,16 +595,20 @@ func TessLwPolyline(e *entity.EntLwPolyline, t Xform) []Stroke {
 		}
 		return 0
 	}
-	for i := 0; i < n-1; i++ {
+	segments := n - 1
+	if e.IsClosed() && !e.IsClosedByGeometry() {
+		segments = n
+	}
+	for i := 0; i < segments; i++ {
+		j := (i + 1) % n
 		p1 := t.Apply(e.Vertices[i])
-		p2 := t.Apply(e.Vertices[i+1])
+		p2 := t.Apply(e.Vertices[j])
 		if b := bulgeAt(i); b != 0 {
 			emitArc(p1, p2, b)
 		} else {
 			out = append(out, Stroke{p1.X, p1.Y, p2.X, p2.Y})
 		}
 	}
-	// 几何闭合（首尾顶点重合）时最后一段已回到起点，无需回连段
 	return out
 }
 
