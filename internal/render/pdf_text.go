@@ -63,6 +63,7 @@ type pdfSeg struct {
 // 无轮廓（空格、缺字或彩色字形）——只推进不出墨，与 PNG 空字形掩码
 // 为空的口径一致。
 type pdfGlyph struct {
+	ink  *inkPath // scaled contours shared by all prepared instances of this glyph
 	segs []pdfSeg
 	adv  float64 // em 推进宽（含后备字体归一化；全链缺字默认半角宽）
 }
@@ -380,7 +381,9 @@ func (sh *pdfShaper) appendLineAt(em *pdfEmitter, l pdfLayout, line string, uOff
 			// 常量项：pen 推进 + 镜像符号（gx 项已含 su，pen 侧单独乘）
 			cx := p0x + l.ux*l.h*su*pen
 			cy := p0y + l.uy*l.h*su*pen
-			em.appendGlyphSegs(g.segs, cx, cy, ax, ay, bx, by, col)
+			if em.ink == nil || em.ink.addGlyph(g, inkTransform{cx, cy, ax, ay, bx, by}, col) {
+				em.appendGlyphSegs(g.segs, cx, cy, ax, ay, bx, by, col)
+			}
 		}
 		pen += g.adv * l.wf
 	}

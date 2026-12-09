@@ -88,21 +88,24 @@ func layoutRenderViewport(group *layoutGroup, box *[4]float64) (drawing.Box2, er
 		return sheetViewport(*box), nil
 	}
 	b := drawing.Box2{MinX: group.bounds[0], MinY: group.bounds[1], MaxX: group.bounds[2], MaxY: group.bounds[3]}
-	if group.hasBounds && !b.Invalid() && b.MaxX > b.MinX && b.MaxY > b.MinY {
-		if group.space == SpacePaper && group.paperSize[0] > 0 && group.paperSize[1] > 0 {
-			paper := drawing.Box2{MinX: 0, MinY: 0, MaxX: group.paperSize[0], MaxY: group.paperSize[1]}
-			b = unionBox(paper, b)
+	if group.space == SpacePaper {
+		if !group.hasBounds {
+			b = drawing.Box2{MinX: math.Inf(1), MinY: math.Inf(1), MaxX: math.Inf(-1), MaxY: math.Inf(-1)}
 		}
-	} else if group.space == SpacePaper {
-		b = drawing.Box2{MinX: math.Inf(1), MinY: math.Inf(1), MaxX: math.Inf(-1), MaxY: math.Inf(-1)}
-	}
-	// DXF layouts do not carry LAYOUT paper sizes. The paper-space viewport
-	// rectangles still describe the sheet extent, so include them instead of
-	// shrinking the render to the title-block text bounds.
-	if group.space == SpacePaper && (group.paperSize[0] <= 0 || group.paperSize[1] <= 0) {
-		for _, vp := range group.viewports {
-			b.Extend(vp.Rect[0], vp.Rect[1])
-			b.Extend(vp.Rect[2], vp.Rect[3])
+		// LIMMIN and LIMMAX are in native layout units, including the plot
+		// origin. Physical media dimensions can be 25.4 times larger.
+		if validRect(group.paperLimits) {
+			paper := arrayBox(group.paperLimits)
+			if b.Invalid() {
+				b = paper
+			} else {
+				b = unionBox(b, paper)
+			}
+		} else {
+			for _, vp := range group.viewports {
+				b.Extend(vp.Rect[0], vp.Rect[1])
+				b.Extend(vp.Rect[2], vp.Rect[3])
+			}
 		}
 	}
 	if b.Invalid() || b.MaxX <= b.MinX || b.MaxY <= b.MinY {
@@ -185,7 +188,7 @@ func renderLayoutGroup(doc *drawing.Document, group *layoutGroup, viewport drawi
 		}
 		modelPrims := modelLayoutPrimitives(doc)
 		for _, vp := range group.viewports {
-			pieces, warnings := composeViewport(modelPrims, vp, group.paperSize)
+			pieces, warnings := composeViewport(modelPrims, vp, group.nativePaperSize(), cv.lineWidth/scale)
 			result.Warnings = append(result.Warnings, warnings...)
 			if len(pieces) == 0 {
 				continue
@@ -217,13 +220,19 @@ func renderLayoutGroup(doc *drawing.Document, group *layoutGroup, viewport drawi
 	return result, nil
 }
 
-// layoutPrimitives expands a single layout's entity set with the same
-// filtering used by model rendering.
-func layoutPrimitives(doc *drawing.Document, group *layoutGroup) []drawing.Primitive {
+// expandLayout tessellates just the entities owned by one native layout.
+func expandLayout(doc *drawing.Document, group *layoutGroup) []drawing.Primitive {
 	copyDoc := *doc
 	copyDoc.ModelSpace = group.entities
 	copyDoc.PspaceSpace = nil
-	prims := drawing.NewTessellator(&copyDoc).ExpandAll()
+	return drawing.NewTessellator(&copyDoc).ExpandAll()
+}
+
+func layoutPrimitives(doc *drawing.Document, group *layoutGroup) []drawing.Primitive {
+	return cleanLayoutPrimitives(expandLayout(doc, group))
+}
+
+func cleanLayoutPrimitives(prims []drawing.Primitive) []drawing.Primitive {
 	prims = filterRadiatingStrokes(prims)
 	base := quantileSheetBounds(prims)
 	if base.Invalid() {
@@ -234,21 +243,13 @@ func layoutPrimitives(doc *drawing.Document, group *layoutGroup) []drawing.Primi
 
 // modelLayoutPrimitives expands and filters model space for VIEWPORT composition.
 func modelLayoutPrimitives(doc *drawing.Document) []drawing.Primitive {
-	copyDoc := *doc
-	copyDoc.PspaceSpace = nil
-	prims := drawing.NewTessellator(&copyDoc).ExpandAll()
-	prims = filterRadiatingStrokes(prims)
-	base := quantileSheetBounds(prims)
-	if base.Invalid() {
-		base = drawing.Box2{MinX: 0, MinY: 0, MaxX: 1, MaxY: 1}
-	}
-	return dropOriginAnchored(prims, base)
+	return layoutPrimitives(doc, &layoutGroup{entities: doc.ModelSpace})
 }
 
 // composeViewport transforms model primitives into paper coordinates for one
 // VIEWPORT and returns them ready for drawing. Unsupported viewports are
 // skipped with a warning instead of silently rendering wrong geometry.
-func composeViewport(modelPrims []drawing.Primitive, vp LayoutViewport, paperSize [2]float64) ([]drawing.Primitive, []string) {
+func composeViewport(modelPrims []drawing.Primitive, vp LayoutViewport, paperSize [2]float64, strokeRadius float64) ([]drawing.Primitive, []string) {
 	var warnings []string
 	if vp.Width <= 0 || vp.Height <= 0 {
 		return nil, nil
@@ -280,18 +281,25 @@ func composeViewport(modelPrims []drawing.Primitive, vp LayoutViewport, paperSiz
 		dx, dy := (x-vx)*s, (y-vy)*s
 		return cx + dx*cos - dy*sin, cy + dx*sin + dy*cos
 	}
-	// Model-space box corresponding to the viewport rectangle (plus margin)
-	// for coarse prefiltering; exact clipping is done on the pixel canvas.
-	rect := drawing.Box2{MinX: vp.Rect[0], MinY: vp.Rect[1], MaxX: vp.Rect[2], MaxY: vp.Rect[3]}
-	inv := drawing.Box2{
-		MinX: vx + (rect.MinX-cx)/s - 0.1*vp.ViewSize,
-		MinY: vy + (rect.MinY-cy)/s - 0.1*vp.ViewSize,
-		MaxX: vx + (rect.MaxX-cx)/s + 0.1*vp.ViewSize,
-		MaxY: vy + (rect.MaxY-cy)/s + 0.1*vp.ViewSize,
+	// Invert all four paper corners. An axis-aligned inverse misses geometry
+	// near the long ends of a twisted rectangular viewport.
+	inv := drawing.Box2{MinX: math.Inf(1), MinY: math.Inf(1), MaxX: math.Inf(-1), MaxY: math.Inf(-1)}
+	for _, x := range []float64{vp.Rect[0], vp.Rect[2]} {
+		for _, y := range []float64{vp.Rect[1], vp.Rect[3]} {
+			dx, dy := (x-cx)/s, (y-cy)/s
+			inv.Extend(vx+dx*cos+dy*sin, vy-dx*sin+dy*cos)
+		}
 	}
-	out := make([]drawing.Primitive, 0, len(modelPrims))
+	margin := strokeRadius / s
+	inv.MinX -= margin
+	inv.MinY -= margin
+	inv.MaxX += margin
+	inv.MaxY += margin
+	var out []drawing.Primitive
 	for i := range modelPrims {
-		if !primInBox(&modelPrims[i], inv) {
+		p := &modelPrims[i]
+		// A solid may cover the viewport even when all its edges are outside.
+		if p.Kind == 0 && p.Kind0 != "SOLID" && p.Kind0 != "HATCH_SOLID" && !primInBox(p, inv) {
 			continue
 		}
 		out = append(out, transformPrimitive(modelPrims[i], apply, angle, s))
@@ -336,7 +344,6 @@ func transformPrimitive(p drawing.Primitive, apply func(x, y float64) (float64, 
 		vx, vy := apply(p.Lb.X+p.Lb.Tx.Vx, p.Lb.Y+p.Lb.Tx.Vy)
 		tx.Ux, tx.Uy = ux-x, uy-y
 		tx.Vx, tx.Vy = vx-x, vy-y
-		tx.RectWidth *= scale
 		out.Lb.Tx = &tx
 	}
 	return out

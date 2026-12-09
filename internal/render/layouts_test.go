@@ -182,7 +182,7 @@ func TestComposeViewportSkips3D(t *testing.T) {
 		ViewDir: [3]float64{1, -1, 1}, Status: 1, Active: true,
 		Rect: [4]float64{0, 0, 20, 20},
 	}
-	out, warnings := composeViewport(prims, vp, [2]float64{0, 0})
+	out, warnings := composeViewport(prims, vp, [2]float64{0, 0}, 0)
 	if len(out) != 0 {
 		t.Fatalf("3D viewport produced %d primitives", len(out))
 	}

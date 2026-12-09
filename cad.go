@@ -79,6 +79,23 @@ type Layout = render.Layout
 // LayoutResult 单布局/布局区域的渲染产出（含实际 viewport）。
 type LayoutResult = render.LayoutResult
 
+// PageRenderer shares tessellated layout geometry and fonts across pages.
+type PageRenderer = render.PageRenderer
+
+// Page contains a prepared layout's clipped vector paths and geometry queries.
+type Page = render.Page
+
+// PDFPage places one prepared page in a caller-selected PDF rectangle.
+type PDFPage = render.PDFPage
+
+// NewPageRenderer prepares caller-selected pages from one document.
+func NewPageRenderer(doc *Document, opts RenderOptions) (*PageRenderer, error) {
+	return render.NewPageRenderer(doc, opts)
+}
+
+// RenderPagesPDF writes the selected vector pages in the supplied order.
+func RenderPagesPDF(pages []PDFPage) ([]byte, error) { return render.RenderPagesPDF(pages) }
+
 // RenderPNG 将文档渲染为 PNG 字节流。
 func RenderPNG(doc *Document, opts RenderOptions) ([]byte, error) {
 	return render.RenderPNG(doc, opts)

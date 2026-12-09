@@ -167,10 +167,11 @@ type pdfGroup struct {
 // 分组收集填充路径，置于线段之下（底色语义：填充盖背景、被线稿盖住，
 // 避免 hatch 底色糊住图形细节）；占位框并入线段分组（描边口径同 SVG）。
 type pdfEmitter struct {
-	k            float64 // 世界单位 → pt 缩放
-	offX, offY   float64 // 页面原点对应的世界坐标（vp.Min）
-	pageW, pageH float64 // 页面尺寸（pt，背景矩形用）
-	strokeW      float64 // 线宽（pt）
+	ink          *inkLayer // records the paths emitted for prepared-page geometry queries
+	k            float64   // 世界单位 → pt 缩放
+	offX, offY   float64   // 页面原点对应的世界坐标（vp.Min）
+	pageW, pageH float64   // 页面尺寸（pt，背景矩形用）
+	strokeW      float64   // 线宽（pt）
 	bg           color.RGBA
 	hatchGrp     []*pdfGroup
 	hatchIdx     map[rgbKey]int
@@ -254,6 +255,9 @@ func (em *pdfEmitter) emit(p *drawing.Primitive) {
 			if !drawing.Plausible(s.X1, s.Y1) || !drawing.Plausible(s.X2, s.Y2) {
 				continue
 			}
+			if em.ink != nil && !em.ink.addStroke(s, k) {
+				continue
+			}
 			x1, y1 := em.xy(s.X1, s.Y1)
 			x2, y2 := em.xy(s.X2, s.Y2)
 			if x1 == x2 && y1 == y2 {
@@ -315,6 +319,9 @@ func (em *pdfEmitter) emitHatchFill(p *drawing.Primitive, k rgbKey) bool {
 	rings := hatchRings(p.Strokes)
 	if rings == nil {
 		return false
+	}
+	if em.ink != nil && !em.ink.recordFill(rings, k) {
+		return true
 	}
 	g := em.groupFor(&em.hatchGrp, em.hatchIdx, k)
 	for _, ring := range rings {
@@ -461,8 +468,18 @@ func (em *pdfEmitter) appendLabelBoxPDF(lb *drawing.Label, k rgbKey) {
 	g := em.groupFor(&em.strokeGrp, em.strokeIdx, k)
 	cos, sin := math.Cos(lb.Rot), math.Sin(lb.Rot)
 	half := lb.H / 2
+	var points [4][2]float64
 	for i, c := range [4][2]float64{{0, 0}, {lb.W, 0}, {lb.W, half}, {0, half}} {
-		x, y := em.xy(lb.X+c[0]*cos-c[1]*sin, lb.Y+c[0]*sin+c[1]*cos)
+		points[i] = [2]float64{lb.X + c[0]*cos - c[1]*sin, lb.Y + c[0]*sin + c[1]*cos}
+	}
+	if em.ink != nil {
+		for i, a := range points {
+			b := points[(i+1)%4]
+			em.ink.addStroke(drawing.Stroke{X1: a[0], Y1: a[1], X2: b[0], Y2: b[1]}, k)
+		}
+	}
+	for i, c := range points {
+		x, y := em.xy(c[0], c[1])
 		g.buf = appendPDFNum(appendPDFNum(g.buf, ' ', x), ' ', y)
 		if i == 0 {
 			g.buf = append(g.buf, " m\n"...)
@@ -539,6 +556,11 @@ func (em *pdfEmitter) appendGlyphSegs(segs []pdfSeg, cx, cy, ax, ay, bx, by floa
 // （rg 颜色 + 闭合子路径 + f，置于线稿之下）→ 线段分组（RG 颜色 +
 // w 线宽 + 批量路径 + S）→ 文本分组（rg 颜色 + 轮廓路径 + f）。
 func (em *pdfEmitter) finish() []byte {
+	b := em.background()
+	return em.appendPaths(b)
+}
+
+func (em *pdfEmitter) background() []byte {
 	var b []byte
 	// 背景：整页矩形填充（0 0 pageW pageH re f）
 	b = appendPDFNum(b, ' ', float64(em.bg.R)/255)
@@ -549,6 +571,10 @@ func (em *pdfEmitter) finish() []byte {
 	b = appendPDFNum(b, ' ', em.pageW)
 	b = appendPDFNum(b, ' ', em.pageH)
 	b = append(b, " re f\n"...)
+	return b
+}
+
+func (em *pdfEmitter) appendPaths(b []byte) []byte {
 	// HATCH/SOLID 填充组先于线稿输出（底色语义：填充盖背景、线段描边
 	// 再盖填充——hatch 底色在线稿之下，不糊住图形边界细节）；填充分组
 	// 无线宽设置（填充与线宽无关）
@@ -635,7 +661,7 @@ func (w *pdfWriter) set(num int, body []byte) {
 }
 
 // addStream 写入一个 Flate 压缩流对象，返回对象编号。
-func (w *pdfWriter) addStream(data []byte) int {
+func pdfStream(data []byte) []byte {
 	var z bytes.Buffer
 	zw := zlib.NewWriter(&z)
 	_, _ = zw.Write(data)
@@ -646,8 +672,12 @@ func (w *pdfWriter) addStream(data []byte) int {
 	body = append(body, " /Filter /FlateDecode >>\nstream\n"...)
 	body = append(body, z.Bytes()...)
 	body = append(body, "\nendstream"...)
+	return body
+}
+
+func (w *pdfWriter) addStream(data []byte) int {
 	num := w.alloc()
-	w.set(num, body)
+	w.set(num, pdfStream(data))
 	return num
 }
 
