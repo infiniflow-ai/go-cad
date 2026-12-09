@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"github.com/unitedrhino/go-cad/internal/drawing"
+	"github.com/unitedrhino/go-cad/internal/geojson"
 	"github.com/unitedrhino/go-cad/internal/render"
 	"github.com/unitedrhino/go-cad/internal/writer"
 )
@@ -29,6 +30,28 @@ type Entity interface {
 
 // RenderOptions 渲染选项（尺寸/背景等）。
 type RenderOptions = render.RenderOptions
+
+// GeoJSONCoordinateMode 表示 GeoJSON 的坐标语义。
+type GeoJSONCoordinateMode = geojson.CoordinateMode
+
+// GeoJSONCoordinateTransform 将 CAD 坐标转换为 WGS 84 经度、纬度。
+type GeoJSONCoordinateTransform = geojson.CoordinateTransform
+
+// GeoJSONOptions 配置 GeoJSON 坐标模式、曲线精度与遍历限制。
+type GeoJSONOptions = geojson.Options
+
+// GeoJSONDiagnostic 描述导出时跳过的图元或不完整的块展开。
+type GeoJSONDiagnostic = geojson.Diagnostic
+
+// GeoJSONStats 汇总导出、整实体跳过数量及不完整几何诊断。
+type GeoJSONStats = geojson.Stats
+
+const (
+	// GeoJSONModeWGS84 表示输出 RFC 7946 经度、纬度坐标。
+	GeoJSONModeWGS84 = geojson.CoordinateModeWGS84
+	// GeoJSONModeCAD 表示输出不符合 RFC 7946 地理坐标语义的 CAD 本地平面坐标。
+	GeoJSONModeCAD = geojson.CoordinateModeCAD
+)
 
 // Sheet 图纸分幅定义。
 type Sheet = render.Sheet
@@ -56,6 +79,23 @@ type Layout = render.Layout
 // LayoutResult 单布局/布局区域的渲染产出（含实际 viewport）。
 type LayoutResult = render.LayoutResult
 
+// PageRenderer shares tessellated layout geometry and fonts across pages.
+type PageRenderer = render.PageRenderer
+
+// Page contains a prepared layout's clipped vector paths and geometry queries.
+type Page = render.Page
+
+// PDFPage places one prepared page in a caller-selected PDF rectangle.
+type PDFPage = render.PDFPage
+
+// NewPageRenderer prepares caller-selected pages from one document.
+func NewPageRenderer(doc *Document, opts RenderOptions) (*PageRenderer, error) {
+	return render.NewPageRenderer(doc, opts)
+}
+
+// RenderPagesPDF writes the selected vector pages in the supplied order.
+func RenderPagesPDF(pages []PDFPage) ([]byte, error) { return render.RenderPagesPDF(pages) }
+
 // RenderPNG 将文档渲染为 PNG 字节流。
 func RenderPNG(doc *Document, opts RenderOptions) ([]byte, error) {
 	return render.RenderPNG(doc, opts)
@@ -64,6 +104,14 @@ func RenderPNG(doc *Document, opts RenderOptions) ([]byte, error) {
 // RenderSVG 将文档渲染为 SVG 字节流。
 func RenderSVG(doc *Document, opts RenderOptions) ([]byte, error) {
 	return render.RenderSVG(doc, opts)
+}
+
+// RenderPDF 将文档渲染为单页矢量 PDF 字节流：线段为路径描边、文本经
+// 字形轮廓路径化填充（不嵌字体，任意查看器无字体依赖）。opts.Width 仅
+// 作线宽名义基准；页面尺寸按世界单位毫米假设折算 pt（超查看器上限时
+// 等比钳制）。无系统矢量字体时文本回退半高占位框。
+func RenderPDF(doc *Document, opts RenderOptions) ([]byte, error) {
+	return render.RenderPDF(doc, opts)
 }
 
 // RenderSheetPNG 渲染单张图纸为 PNG。
@@ -76,9 +124,22 @@ func RenderSheetSVG(doc *Document, sheet Sheet, opts RenderOptions) ([]byte, err
 	return render.RenderSheetSVG(doc, sheet, opts)
 }
 
-// RenderAllSheets 渲染全部图纸（format 为 "png"/"svg"）。
+// RenderSheetPDF 渲染单张图纸为单页矢量 PDF（无书签——单页无导航意义）。
+func RenderSheetPDF(doc *Document, sheet Sheet, opts RenderOptions) ([]byte, error) {
+	return render.RenderSheetPDF(doc, sheet, opts)
+}
+
+// RenderAllSheets 渲染全部图纸（format 为 "png"/"svg"，逐张字节流；
+// PDF 的多页单文件形态走 RenderSheetsPDF）。
 func RenderAllSheets(doc *Document, opts RenderOptions, format string) ([]SheetResult, error) {
 	return render.RenderAllSheets(doc, opts, format)
+}
+
+// RenderSheetsPDF 图框切分渲染为单个多页矢量 PDF：首页固定"整图全览"，
+// 逐图框一页，书签树 = 图名列表（打开即显示书签）。无图框图纸兜底
+// 整图单页（口径同 RenderAllSheets）。
+func RenderSheetsPDF(doc *Document, opts RenderOptions) ([]byte, error) {
+	return render.RenderSheetsPDF(doc, opts)
 }
 
 // DetectSheets 检测图纸分幅（图框识别）。
@@ -120,6 +181,13 @@ func WriteDwgR2004(doc *Document, w io.Writer) error { return writer.WriteDwgR20
 
 // WriteDwgR2007 写出 R2007（AC1021）DWG。
 func WriteDwgR2007(doc *Document, w io.Writer) error { return writer.WriteDwgR2007(doc, w) }
+
+// WriteGeoJSON 将模型空间中的二维图元写为 GeoJSON FeatureCollection。
+// WGS 84 模式必须提供坐标转换函数；CAD 本地坐标模式显式输出平面坐标且不代表 RFC 7946 地理坐标。
+// 返回的 Stats.Complete=false 表示有几何被省略、图元被跳过或块实例未完整展开。
+func WriteGeoJSON(doc *Document, w io.Writer, options GeoJSONOptions) (GeoJSONStats, error) {
+	return geojson.Write(doc, w, options)
+}
 
 // Parse 解析 DWG 字节流（R13~R2018 主流容器 + R9/R10/R11 pre-R13）。
 func Parse(data []byte) (*Document, error) { return drawing.Parse(data) }

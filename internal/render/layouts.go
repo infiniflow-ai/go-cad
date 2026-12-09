@@ -54,15 +54,16 @@ type Layout struct {
 
 // layoutGroup is the internal entity carrier behind a Layout.
 type layoutGroup struct {
-	id        string
-	name      string
-	space     SpaceKind
-	owner     uint64
-	entities  []any
-	bounds    [4]float64
-	hasBounds bool
-	paperSize [2]float64
-	viewports []LayoutViewport
+	id          string
+	name        string
+	space       SpaceKind
+	owner       uint64
+	entities    []any
+	bounds      [4]float64
+	hasBounds   bool
+	paperSize   [2]float64
+	paperLimits [4]float64 // native LAYOUT limits, distinct from media size in mm
+	viewports   []LayoutViewport
 }
 
 // Layouts enumerates the model layout and every paper-space layout in a
@@ -104,13 +105,20 @@ func LayoutByID(doc *drawing.Document, id string) (Layout, bool) {
 // pre-R13 PspaceSpace list, and *Paper_Space block definitions, deduplicated
 // by handle.
 func layoutGroups(doc *drawing.Document) []layoutGroup {
+	groups := collectLayoutGroups(doc)
+	for i := range groups {
+		g := &groups[i]
+		g.bounds, g.hasBounds = layoutContentBounds(expandLayout(doc, g), g.space)
+	}
+	return groups
+}
+
+func collectLayoutGroups(doc *drawing.Document) []layoutGroup {
 	if doc == nil {
 		return nil
 	}
-	model := *doc
-	model.PspaceSpace = nil
-	modelGroup := layoutGroup{id: "model", name: "模型", space: SpaceModel, entities: model.ModelSpace}
-	modelGroup.bounds, modelGroup.hasBounds = layoutContentBounds(&model, SpaceModel)
+	modelGroup := layoutGroup{id: "model", name: "模型", space: SpaceModel, entities: doc.ModelSpace}
+
 	groups := []layoutGroup{modelGroup}
 
 	type paperCollect struct {
@@ -177,20 +185,18 @@ func layoutGroups(doc *drawing.Document) []layoutGroup {
 		c := byOwner[owner]
 		info := layouts[owner]
 		group := layoutGroup{
-			id:        fmt.Sprintf("paper:%x", owner),
-			name:      info.name,
-			space:     SpacePaper,
-			owner:     owner,
-			entities:  c.entities,
-			paperSize: info.paperSize,
+			id:          fmt.Sprintf("paper:%x", owner),
+			name:        info.name,
+			space:       SpacePaper,
+			owner:       owner,
+			entities:    c.entities,
+			paperSize:   info.paperSize,
+			paperLimits: info.limits,
 		}
 		if group.name == "" {
 			group.name = paperLayoutFallbackName(doc, owner)
 		}
-		copyDoc := model
-		copyDoc.ModelSpace = c.entities
-		copyDoc.PspaceSpace = nil
-		group.bounds, group.hasBounds = layoutContentBounds(&copyDoc, SpacePaper)
+
 		group.viewports = collectLayoutViewports(c.entities)
 		groups = append(groups, group)
 	}
@@ -198,21 +204,75 @@ func layoutGroups(doc *drawing.Document) []layoutGroup {
 }
 
 // layoutMeta is the LAYOUT-object metadata keyed by block-header handle.
+func (g *layoutGroup) nativePaperSize() [2]float64 {
+	if validRect(g.paperLimits) {
+		return [2]float64{g.paperLimits[2] - g.paperLimits[0], g.paperLimits[3] - g.paperLimits[1]}
+	}
+	return [2]float64{}
+}
+
 type layoutMeta struct {
 	name      string
 	paperSize [2]float64
+	limits    [4]float64
 }
 
 func paperLayoutInfo(doc *drawing.Document) map[uint64]layoutMeta {
 	out := map[uint64]layoutMeta{}
-	for _, obj := range doc.InternalObjs {
-		if obj == nil || obj.Name != "LAYOUT" || len(obj.Handles) == 0 {
-			continue
+	var handles []uint64
+	for h, obj := range doc.InternalObjs {
+		if obj != nil && obj.Name == "LAYOUT" {
+			handles = append(handles, h)
 		}
-		name, _ := obj.Field("layout_name").(string)
-		w, _ := obj.Field("plotsettings.paper_width").(float64)
-		h, _ := obj.Field("plotsettings.paper_height").(float64)
-		out[obj.Handles[0]] = layoutMeta{name: strings.TrimSpace(name), paperSize: [2]float64{w, h}}
+	}
+	sort.Slice(handles, func(i, j int) bool { return handles[i] < handles[j] })
+	var implicit uint64
+	mostMembers := 0
+	for _, h := range handles {
+		obj := doc.InternalObjs[h]
+		// Plot settings contribute additional handle slots in newer DWGs.
+		// The associated block is the reference to a paper BLOCK_HEADER.
+		for _, ref := range obj.Handles {
+			block := doc.InternalObjs[ref]
+			if block == nil || block.Name != "BLOCK_HEADER" {
+				continue
+			}
+			blockName, _ := block.Field("name").(string)
+			if !isPaperSpaceBlockName(blockName) {
+				continue
+			}
+			if _, exists := out[ref]; exists {
+				break
+			}
+			name, _ := obj.Field("layout_name").(string)
+			w, _ := obj.Field("plotsettings.paper_width").(float64)
+			height, _ := obj.Field("plotsettings.paper_height").(float64)
+			if rotation, _ := obj.Field("plotsettings.plot_rotation_mode").(int64); rotation == 1 || rotation == 3 {
+				w, height = height, w
+			}
+			meta := layoutMeta{name: strings.TrimSpace(name), paperSize: [2]float64{w, height}}
+			lo, _ := obj.Field("LIMMIN").([]float64)
+			hi, _ := obj.Field("LIMMAX").([]float64)
+			if len(lo) >= 2 && len(hi) >= 2 {
+				meta.limits = [4]float64{lo[0], lo[1], hi[0], hi[1]}
+			}
+			out[ref] = meta
+			// DWG entmode 1 omits the owner of the active paper block. Its
+			// BLOCK_HEADER still references those members explicitly.
+			members := 0
+			for _, eh := range block.Handles {
+				if base := entity.EntityBase(doc.ByHandle[eh]); base != nil && base.Mode == 1 && base.Owner == 0 {
+					members++
+				}
+			}
+			if members > mostMembers {
+				implicit, mostMembers = ref, members
+			}
+			break
+		}
+	}
+	if implicit != 0 {
+		out[0] = out[implicit]
 	}
 	return out
 }
@@ -359,8 +419,7 @@ func (l Layout) ModelBoxToPaper(box [4]float64) ([4]float64, bool) {
 // content bounds in native layout coordinates. Model space uses the same
 // text-aware robust bounds as RenderPNG; paper layouts use exact extents so
 // title-block and notes stay inside the sheet.
-func layoutContentBounds(doc *drawing.Document, space SpaceKind) ([4]float64, bool) {
-	prims := drawing.NewTessellator(doc).ExpandAll()
+func layoutContentBounds(prims []drawing.Primitive, space SpaceKind) ([4]float64, bool) {
 	if len(prims) == 0 {
 		return [4]float64{}, false
 	}
